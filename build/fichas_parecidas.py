@@ -32,6 +32,7 @@ import numpy as np  # noqa: E402
 
 import faces  # noqa: E402
 import sb  # noqa: E402
+from padron_unico import REGLA_NE  # noqa: E402
 
 
 def main():
@@ -45,6 +46,23 @@ def main():
     print("Buscando candidatos por nombre…", flush=True)
     pares = cli.rpc("fichas_candidatas") or []
     print("  pares: %d   (%.0f s)" % (len(pares), time.time() - t0), flush=True)
+
+    # LOS PARES QUE NO SALEN DEL NOMBRE (3/12/2026)
+    #
+    # padron_unico.py manda al juego los pares de un no egresado que aparece
+    # en Alumni o Alumnos actuales con otra ficha (regla REGLA_NE). No salen
+    # de fichas_candidatas, y este script reescribe la tabla entera: sin
+    # esto se borrarian en la vuelta siguiente. Se conservan y se les
+    # calcula la cara como a los demas. Los que ya se fusionaron o se
+    # descartaron los saca el juego solo (join con people sin noise).
+    sb.CLAVES.setdefault("fichas_parecidas", ("a_id", "b_id"))
+    ya = {(int(r["a_id"]), int(r["b_id"])) for r in pares}
+    propios = [r for r in cli.select("fichas_parecidas",
+                                     select="a_id,b_id,regla,parecido_nombre",
+                                     regla="eq." + REGLA_NE)
+               if (int(r["a_id"]), int(r["b_id"])) not in ya]
+    pares = list(pares) + propios
+    print("  pares de no egresados que se conservan: %d" % len(propios), flush=True)
 
     refs = np.load(faces.npz("_referencias.npz"), allow_pickle=True)
     rv = refs["vecs"].astype(np.float32)

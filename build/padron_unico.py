@@ -24,6 +24,8 @@ LAS TRES PESTAÑAS
                     origenes (report, replies, staff) de la que se arma esta.
   Alumnos actuales  el export de iSAMS, mismas columnas que la fuente de hoy.
   Alumni            exalumnos: nombre, apellido, sede y camada.
+  No egresados      los que se fueron antes de egresar (3/12/2026). Por
+                    debajo de las otras dos: ver no_egresados_comparar().
 
 LO QUE LA APP CORRIGIO NO SE PISA
 
@@ -39,7 +41,8 @@ import unicodedata
 from collections import Counter, defaultdict
 
 import sb
-from padron_sheet import Hojas, SA_PATH, SHEET
+from padron_sheet import (Hojas, SA_PATH, SHEET, HOJA_NE, COL_FICHA_NE, ORIGEN_NE,
+                          COL_ANIO_SALIDA, COL_ULTIMO_CURSO, columnas_ne, en_actions)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -222,17 +225,381 @@ def alumni(h):
     return gente
 
 
+def pegado(s):
+    """El nombre sin espacios: el apostrofo esta escrito de dos maneras en el
+    padron ("odwyer" / "o dwyer"), y crear_no_egresado compara asi."""
+    return clave(s).replace(" ", "")
+
+
+# La sede de la hoja No egresados. "Ambas" es un valor que alguien escribio, no
+# un default: crear_no_egresado acepta Both, igual que las 19 fichas que ya lo
+# tienen. Vacio o algo que no se reconoce: None, y la fila no se crea.
+SEDES_NE = {"north": "North", "norte": "North", "norte / north": "North",
+            "north site": "North", "quilmes": "Quilmes", "quilmes site": "Quilmes",
+            "both": "Both", "ambas": "Both", "ambas / both": "Both"}
+# El rango de crear_no_egresado (sql/no_egresado.sql)
+ANIO_MIN = 1898
+# La regla con la que los pares van al juego Fusionar (fichas_parecidas).
+# fichas_parecidas.py reescribe la tabla entera en cada vuelta y conserva los
+# pares con esta regla: si no, se borrarian una hora despues.
+REGLA_NE = "no egresado en otra hoja"
+
+
+def no_egresados(h):
+    """No egresados: los que se fueron antes de egresar (3/12/2026).
+
+    Una fila por persona: Nombre, Apellido, Sede, Año en que se fue, Ultimo
+    curso, Cargado por, Cuando, Ficha. Las que entran desde la app (Admin)
+    llegan con Ficha: padron_sheet.py las escribe con el id. Las cargadas a
+    mano en el sheet llegan sin Ficha. Si la pestaña no existe, la hoja esta
+    vacia: no es un error."""
+    import time as _t
+    if HOJA_NE not in h.hojas():
+        print("\n(la pestaña \"%s\" no existe todavia: se lee vacia)" % HOJA_NE)
+        return []
+    filas, i = leer(h, HOJA_NE)
+    hoy = int(_t.strftime("%Y"))
+    out = []
+    for n, f in enumerate(filas, start=2):
+        nom, ape = col(f, i, "nombre"), col(f, i, "apellido")
+        if not nom or not ape:
+            continue
+        ficha = col(f, i, "ficha")
+        sede = col(f, i, "sede")
+        anio = col(f, i, "año en que se fue")
+        ok_anio = anio.isdigit() and ANIO_MIN <= int(anio) <= hoy
+        out.append({"fila": n,
+                    "nombre": titulo(nom + " " + ape),
+                    "apellido": titulo(ape),
+                    "sede": SEDES_NE.get(" ".join(sede.lower().split())),
+                    "sede_txt": sede,
+                    "anio": int(anio) if ok_anio else None,
+                    "anio_txt": anio,
+                    "curso": col(f, i, "último curso") or None,
+                    "ficha": int(ficha) if ficha.isdigit() else None})
+    return out
+
+
+def indice_alumnos(gente_db):
+    """pegado -> fichas de alumno, por nombre y por alias (como crear_no_egresado)."""
+    out = defaultdict(list)
+    for p in gente_db.values():
+        if p.get("kind") != "student":
+            continue
+        ks = {pegado(p.get("display_name"))} | {pegado(a) for a in (p.get("aliases") or [])}
+        for k in ks:
+            if k and p not in out[k]:
+                out[k].append(p)
+    return out
+
+
+def es_no_egresado(p):
+    """La regla de la base (sql/no_egresado.sql): alumno, sin camada, y la
+    marca o el año de salida."""
+    return (p.get("kind") == "student" and not p.get("cohort")
+            and (p.get("origen") == ORIGEN_NE or p.get(COL_ANIO_SALIDA) is not None))
+
+
+def tiene_marca(p):
+    """La marca de no egresado, haya o no camada: la que se saca cuando la
+    persona aparece en Alumni (que en su pasada ya le pudo poner camada)."""
+    return p.get("origen") == ORIGEN_NE or p.get(COL_ANIO_SALIDA) is not None \
+        or bool(p.get(COL_ULTIMO_CURSO))
+
+
+def no_egresados_comparar(filas, gente_db, por_clave, superiores, corr, extra):
+    """Que hacer con cada fila de "No egresados".
+
+    POR DEBAJO DE ALUMNOS ACTUALES Y ALUMNI. Un chico que se fue y volvio
+    -o que termino egresando- aparece despues en una de esas dos hojas, y ahi
+    manda esa (Diego, 3/12/2026):
+
+      - Si la hoja de arriba cae en la MISMA ficha, se le saca la marca:
+        origen, año de salida y ultimo curso a nulo. La hoja de arriba la
+        completa en su propia pasada (camada, house, sede). Queda rastro en
+        padron_cambios (campo 'no_egresado'), que padron_sheet.py lleva a
+        Correcciones.
+      - Si cae en OTRA ficha (por nombre o alias, sin espacios), son la misma
+        persona en dos fichas: el par va al juego Fusionar (fichas_parecidas,
+        regla REGLA_NE), donde una persona decide mirando las fotos. Con mas
+        de una candidata tambien van todas: el juego muestra de a un par.
+
+    LAS QUE VIENEN DE LA APP traen la Ficha: se cruzan por id y nunca se
+    vuelven a crear. LAS CARGADAS A MANO, sin Ficha (el cruce es sin espacios
+    y mira los alias, como crear_no_egresado):
+
+      - ya hay una ficha no egresada con ese nombre: es esa (se le anota el
+        id en la hoja y no se crea otra; asi una vuelta cortada no duplica),
+      - hay una ficha de alumno con ese nombre sin camada ni nivel: es esa,
+        se le pone la marca de no egresado,
+      - la que hay tiene camada o nivel: figura como egresado o alumno de hoy
+        y la hoja dice que se fue; no se toca, se lista,
+      - se parece a alguien que ya esta: va a padron_dudosas, como toda alta
+        parecida (regla del 23/9),
+      - sin sede o sin año en que se fue: no se crea, se lista (Diego, 3/12:
+        el año es obligatorio, el ultimo curso no),
+      - si no: ficha nueva, igual que la que crea la app.
+    """
+    res = {"de_la_app": [], "manda_arriba": [], "desmarcar": [], "fusionar": [],
+           "ficha_muerta": [], "ya_creada": [], "marcar": [], "conflicto": [],
+           "ambiguas": [], "sin_sede": [], "sin_anio": [], "altas": [], "completar": []}
+    alumnos_idx = indice_alumnos(gente_db)
+    marcadas = {pid for pid, p in gente_db.items()
+                if p.get("kind") == "student" and tiene_marca(p)}
+
+    def arriba(*nombres):
+        for n in nombres:
+            if pegado(n) in superiores:
+                return superiores[pegado(n)]
+        return None
+
+    def completar_datos(p, x):
+        """Año y curso de la hoja donde la ficha los tiene vacios."""
+        faltan = {}
+        for campo, valor in ((COL_ANIO_SALIDA, x.get("anio")),
+                             (COL_ULTIMO_CURSO, x.get("curso"))):
+            if campo in extra and valor and not p.get(campo) \
+                    and (p["id"], campo) not in corr:
+                faltan[campo] = valor
+        if faltan:
+            res["completar"].append((p, faltan))
+
+    vistas = set()
+    for x in filas:
+        if x["ficha"]:
+            p = gente_db.get(x["ficha"])
+            if not p:
+                res["ficha_muerta"].append(x)
+                continue
+            vistas.add(p["id"])
+            sup = arriba(x["nombre"], p["display_name"], *(p.get("aliases") or []))
+            if sup:
+                _arriba(res, p, sup, alumnos_idx, "fila %d" % x["fila"])
+                continue
+            res["de_la_app"].append((x, p))
+            completar_datos(p, x)
+            continue
+
+        cand = alumnos_idx.get(pegado(x["nombre"]), [])
+        sup = arriba(x["nombre"])
+        if sup:
+            if len(cand) == 1:
+                vistas.add(cand[0]["id"])
+                _arriba(res, cand[0], sup, alumnos_idx, "fila %d" % x["fila"])
+            else:
+                res["manda_arriba"].append((x["nombre"], "fila %d" % x["fila"], sup[0], None))
+            continue
+        if len(cand) > 1:
+            res["ambiguas"].append((x, cand))
+            continue
+        if cand:
+            p = cand[0]
+            vistas.add(p["id"])
+            if es_no_egresado(p):
+                res["ya_creada"].append((x, p))
+                completar_datos(p, x)
+            elif p.get("cohort") or p.get("year_code"):
+                res["conflicto"].append((x, p))
+            elif not x["anio"]:
+                res["sin_anio"].append(x)
+            else:
+                res["marcar"].append((x, p))
+                completar_datos(p, x)
+            continue
+        if not x["sede"]:
+            res["sin_sede"].append(x)
+            continue
+        if not x["anio"]:
+            res["sin_anio"].append(x)
+            continue
+        res["altas"].append(x)
+
+    # las marcadas en la base que la hoja todavia no tiene (la app las creo y
+    # padron_sheet.py aun no las escribio): igual se miran contra las de arriba
+    for pid in sorted(marcadas - vistas):
+        p = gente_db[pid]
+        sup = arriba(p["display_name"], *(p.get("aliases") or []))
+        if sup:
+            _arriba(res, p, sup, alumnos_idx, "ficha %d" % p["id"])
+    return res
+
+
+def _arriba(res, p, sup, alumnos_idx, publico):
+    """Una ficha cuya persona esta en Alumnos actuales o Alumni."""
+    hoja, s = sup
+    otras = [c for c in alumnos_idx.get(pegado(s["nombre"]), []) if c["id"] != p["id"]]
+    if not otras:
+        res["manda_arriba"].append((p["display_name"], publico, hoja, p))
+        if tiene_marca(p):
+            res["desmarcar"].append((p, hoja))
+        return
+    for o in otras:
+        res["fusionar"].append((o, p, s["nombre"], hoja))
+
+
+def no_egresados_informe(res, filas):
+    """Lo que se haria. En GitHub el log es publico: ids y filas, no nombres."""
+    pub = en_actions()
+
+    def n(x):
+        return ("fila %s" % x["fila"]) if pub else x["nombre"]
+
+    def f(p):
+        return ("ficha %s" % p["id"]) if pub else "%s (ficha %s)" % (p["display_name"], p["id"])
+
+    print("\n== %s: %d filas" % (HOJA_NE, len(filas)))
+    print("   de la app (con Ficha), al dia:        %d" % len(res["de_la_app"]))
+    print("   cargadas a mano, ficha ya creada:     %d" % len(res["ya_creada"]))
+    print("   cargadas a mano, ficha a marcar:      %d" % len(res["marcar"]))
+    print("   altas nuevas:                         %d" % len(res["altas"]))
+    print("   en Alumnos actuales/Alumni (manda esa): %d" % len(res["manda_arriba"]))
+    print("      de esas, a sacarles la marca:      %d" % len(res["desmarcar"]))
+    print("   pares al juego Fusionar:              %d" % len(res["fusionar"]))
+    print("   con camada o nivel en la ficha:       %d  (no se tocan)" % len(res["conflicto"]))
+    print("   nombre en dos fichas de alumno:       %d  (no se elige)" % len(res["ambiguas"]))
+    print("   sin sede reconocible:                 %d  (no se crean)" % len(res["sin_sede"]))
+    print("   sin año en que se fue:                %d  (no se crean)" % len(res["sin_anio"]))
+    print("   Ficha que ya no esta viva:            %d" % len(res["ficha_muerta"]))
+    if res["completar"]:
+        print("   fichas a completar (año/curso):       %d" % len(res["completar"]))
+    for x in res["altas"]:
+        print("      alta: %s  %s  se fue %s" % (n(x), x["sede"], x["anio"]))
+    for x, p in res["marcar"]:
+        print("      marcar: %s -> %s" % (n(x), f(p)))
+    for local, publico, hoja, p in res["manda_arriba"]:
+        print("      manda %s: %s%s" % (hoja, publico if pub else local,
+                                        "  -> %s" % f(p) if p else ""))
+    for p, hoja in res["desmarcar"]:
+        print("      sacar marca (%s): %s" % (hoja, f(p)))
+    for queda, se_va, nombre, hoja in res["fusionar"]:
+        print("      al juego Fusionar (%s): %s con %s" % (hoja, f(queda), f(se_va)))
+    for x, p in res["conflicto"]:
+        print("      conflicto: %s es %s, que tiene camada %s / nivel %s"
+              % (n(x), f(p), p.get("cohort") or "-", p.get("year_code") or "-"))
+    for x, cand in res["ambiguas"]:
+        print("      ambigua: %s -> fichas %s" % (n(x), ", ".join(str(c["id"]) for c in cand)))
+    for x in res["sin_sede"]:
+        print("      sin sede: %s (dice \"%s\")" % (n(x), "" if pub else x["sede_txt"]))
+    for x in res["sin_anio"]:
+        print("      sin año: %s (dice \"%s\")" % (n(x), "" if pub else x["anio_txt"]))
+    for x in res["ficha_muerta"]:
+        print("      Ficha %s de la fila %s no esta viva (fusionada o ruido)"
+              % (x["ficha"], x["fila"]))
+
+
+def no_egresados_aplicar(cli, h, res, por_clave, extra):
+    """Escribe lo medido. Las altas parecidas a alguien van a padron_dudosas y
+    no se crean. Lo que se crea o se reconoce lleva su id en la columna Ficha
+    de la hoja (Diego, 3/12/2026): es lo que hace que la vuelta siguiente no
+    la vuelva a crear."""
+    fuente = "planilla_no_egresados"
+    n_comp = n_marca = n_alta = n_desm = n_par = 0
+    for p, faltan in res["completar"]:
+        cli.update("people", faltan, id="eq.%d" % p["id"],
+                   **{c: "is.null" for c in faltan})
+        n_comp += 1
+
+    # SACAR LA MARCA: manda la hoja de arriba. El rastro va a padron_cambios
+    # con lo que tenia, y de ahi a Correcciones: si alguien se equivoco al
+    # cargarla en Alumni, se ve que dato se perdio.
+    limpiar = {c: None for c in ("origen", COL_ANIO_SALIDA, COL_ULTIMO_CURSO) if c in extra}
+    for p, hoja in res["desmarcar"]:
+        if not limpiar:
+            break
+        antes = "origen %s, se fue %s, ultimo curso %s" % (
+            p.get("origen") or "-", p.get(COL_ANIO_SALIDA) or "-",
+            p.get(COL_ULTIMO_CURSO) or "-")
+        cli.update("people", limpiar, id="eq.%d" % p["id"])
+        cli.upsert("padron_cambios", [{
+            "person_id": p["id"], "campo": "no_egresado", "antes": antes,
+            "despues": "esta en %s" % hoja, "quien": "padron_unico.py"}])
+        n_desm += 1
+
+    # AL JUEGO FUSIONAR. Los pares van como a_id < b_id, igual que los de
+    # fichas_candidatas. Los que alguien ya contesto "no son" los saca el
+    # propio juego (ficha_par_siguiente mira fichas_no_son).
+    if res["fusionar"]:
+        filas = {}
+        for queda, se_va, _, _ in res["fusionar"]:
+            a_id, b_id = sorted((int(queda["id"]), int(se_va["id"])))
+            filas[(a_id, b_id)] = {"a_id": a_id, "b_id": b_id, "regla": REGLA_NE,
+                                   "parecido_nombre": None, "parecido_cara": None}
+        if filas:
+            cli.upsert("fichas_parecidas", list(filas.values()), on_conflict="a_id,b_id",
+                       ignorar=True)
+        n_par = len(filas)
+
+    ids_hoja = []
+    for x, p in res["ya_creada"]:
+        ids_hoja.append((x["fila"], p["id"]))
+    if "origen" in extra:
+        for x, p in res["marcar"]:
+            marca = {"origen": ORIGEN_NE}
+            if COL_ANIO_SALIDA in extra:
+                marca[COL_ANIO_SALIDA] = x["anio"]
+            cli.update("people", marca, id="eq.%d" % p["id"],
+                       origen="is.null", cohort="is.null", year_code="is.null")
+            ids_hoja.append((x["fila"], p["id"]))
+            n_marca += 1
+
+    pares = parecidas(res["altas"], por_clave)
+    dudosas = {a for a, _, _ in pares}
+    if pares:
+        ids = {}
+        for k, ps in por_clave.items():
+            for q in ps:
+                ids.setdefault(q["display_name"], q["id"])
+        cli.upsert("padron_dudosas",
+                   [{"nombre": a, "hoja": fuente, "parecida_id": ids.get(b),
+                     "parecida_nombre": b, "puntaje": r} for a, b, r in pares],
+                   on_conflict="nombre")
+    for x in res["altas"]:
+        if x["nombre"] in dudosas:
+            continue
+        # lo mismo que inserta crear_no_egresado, con el source de la hoja
+        fila = {"display_name": x["nombre"], "norm_name": clave(x["nombre"]),
+                "kind": "student", "source": fuente, "campus": x["sede"],
+                "cohort": None, "first_seen": None, "last_seen": x["anio"]}
+        if "apellido" in extra:
+            fila["apellido"] = x["apellido"]
+        if "origen" in extra:
+            fila["origen"] = ORIGEN_NE
+        if COL_ANIO_SALIDA in extra:
+            fila[COL_ANIO_SALIDA] = x["anio"]
+        if COL_ULTIMO_CURSO in extra:
+            fila[COL_ULTIMO_CURSO] = x["curso"]
+        # ignorar: si entre la lectura y esta escritura alguien creo la misma
+        # ficha (la app), no se la pisa
+        cli.upsert("people", [fila], on_conflict="norm_name,kind", ignorar=True)
+        nueva = cli.select("people", select="id", norm_name="eq." + fila["norm_name"],
+                           kind="eq.student")
+        if nueva:
+            ids_hoja.append((x["fila"], int(nueva[0]["id"])))
+            n_alta += 1
+    for fila, pid in ids_hoja:
+        h.poner(HOJA_NE, "%s%d" % (COL_FICHA_NE, fila), str(pid))
+    print("   escrito: %d altas, %d marcadas, %d desmarcadas, %d completadas, "
+          "%d pares al juego Fusionar, %d ids en la hoja (%d dudosas sin crear)"
+          % (n_alta, n_marca, n_desm, n_comp, n_par, len(ids_hoja), len(dudosas)))
+    return dudosas
+
+
 # ---------------------------------------------------------------- comparar
 
-def padron(cli):
-    """El padron de hoy, indexado por nombre y por alias."""
+def padron(cli, extra=()):
+    """El padron de hoy, indexado por nombre y por alias.
+
+    extra: columnas que pueden no existir todavia en la base (origen, año de
+    salida, ultimo curso): se piden solo las que columnas_ne() encontro."""
     por_clave = defaultdict(list)
     por_alias = defaultdict(list)
     gente = {}
     # house va en el select: sin el, "lo que ya esta" se leia como vacio y la
     # regla de completar terminaba pisando (23/9/2026)
-    for p in cli.select("people", select="id,display_name,norm_name,kind,campus,"
-                                         "cohort,house,aliases,ex_staff,year_code"):
+    sel = ("id,display_name,norm_name,kind,campus,cohort,house,aliases,ex_staff,"
+           "year_code,source")
+    sel += "".join("," + c for c in extra if c not in sel.split(","))
+    for p in cli.select("people", select=sel):
         if p.get("kind") == "noise":
             continue
         gente[p["id"]] = p
@@ -532,7 +899,7 @@ def aplicar(cli, res, kind, fuente, solo_completar=False):
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser()
-    ap.add_argument("--hoja", default="", help="staff | alumnos | alumni")
+    ap.add_argument("--hoja", default="", help="staff | alumnos | alumni | no_egresados")
     ap.add_argument("--aplicar", action="store_true")
     ap.add_argument("--solo-completar", action="store_true",
                     help="con --aplicar: solo llena campos vacios (house, camada)")
@@ -542,7 +909,8 @@ def main():
         sys.exit("Falta el service account en %s" % SA_PATH)
     h = Hojas(SA_PATH)
     cli = sb.SB()
-    gente_db, por_clave, por_alias = padron(cli)
+    extra = columnas_ne(cli)
+    gente_db, por_clave, por_alias = padron(cli, extra)
     corr = corregidas(cli)
     print("Padron de hoy: %d fichas vivas.  Correcciones a mano: %d"
           % (len(gente_db), len(corr)))
@@ -576,14 +944,37 @@ def main():
                            id="eq.%d" % p["id"], ex_staff_forzado="not.is.true")
                 n_ex += 1
             print("   ex staff segun el Status de la hoja: %d fichas" % n_ex)
+    hoja_alumnos = hoja_alumni = None
     if quiere in ("", "alumnos"):
-        res = comparar("Alumnos actuales", alumnos(h), por_clave, corr, por_alias=por_alias)
+        hoja_alumnos = alumnos(h)
+        res = comparar("Alumnos actuales", hoja_alumnos, por_clave, corr, por_alias=por_alias)
         if a.aplicar:
             dudosas += sorted(aplicar(cli, res, "student", "planilla_alumnos", a.solo_completar))
     if quiere in ("", "alumni"):
-        res = comparar("Alumni", alumni(h), por_clave, corr, por_alias=por_alias)
+        hoja_alumni = alumni(h)
+        res = comparar("Alumni", hoja_alumni, por_clave, corr, por_alias=por_alias)
         if a.aplicar:
             dudosas += sorted(aplicar(cli, res, "student", "planilla_alumni", a.solo_completar))
+    if quiere in ("", "no_egresados", "noegresados"):
+        # las de arriba mandan: Alumnos actuales primero, despues Alumni
+        superiores = {}
+        for nombre_hoja, g in (("Alumni", hoja_alumni if hoja_alumni is not None else alumni(h)),
+                               ("Alumnos actuales", hoja_alumnos if hoja_alumnos is not None
+                                else alumnos(h))):
+            for s in g.values():
+                superiores[pegado(s["nombre"])] = (nombre_hoja, s)
+        filas_ne = no_egresados(h)
+        for c in (COL_ANIO_SALIDA, COL_ULTIMO_CURSO, "origen"):
+            if c not in extra:
+                print("   (people no tiene la columna %s: no se lee ni se escribe)" % c)
+        res_ne = no_egresados_comparar(filas_ne, gente_db, por_clave, superiores, corr, extra)
+        no_egresados_informe(res_ne, filas_ne)
+        if a.aplicar and not a.solo_completar:
+            dudosas += sorted(no_egresados_aplicar(cli, h, res_ne, por_clave, extra))
+        elif a.aplicar:
+            for p, faltan in res_ne["completar"]:
+                cli.update("people", faltan, id="eq.%d" % p["id"],
+                           **{c: "is.null" for c in faltan})
 
     if not a.aplicar:
         print("\nEnsayo: no se escribio nada. Agregar --aplicar.")
