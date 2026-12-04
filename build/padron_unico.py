@@ -27,6 +27,12 @@ LAS TRES PESTAÑAS
   No egresados      los que se fueron antes de egresar (3/12/2026). Por
                     debajo de las otras dos: ver no_egresados_comparar().
 
+STAFF CON CAMADA (3/12/2026)
+
+La camada de una ficha de staff la dan Alumni y Total Archive: si ninguna la
+respalda, o la fila es de otra ficha, se saca (con rastro en padron_cambios).
+Ver staff_camadas().
+
 LO QUE LA APP CORRIGIO NO SE PISA
 
 Diego: si el sheet dice una cosa y alguien ya la corrigio en la app, gana la
@@ -82,16 +88,16 @@ def nombre_que_gana(app, sheet, por_alias=False):
 
     Todas las diferencias de nombre son de acentos o mayusculas: la comparacion
     solo empareja cuando el nombre normalizado coincide. El sheet a veces los
-    agrega ("Persona AH" -> "Persona AH" con tilde) y a veces los
-    saca ("Persona AI" pierde las dos). Gana el que los tiene, venga
+    agrega ("Persona AG" -> "Persona AG" con tilde) y a veces los
+    saca ("Persona AH" pierde las dos). Gana el que los tiene, venga
     de donde venga; si empatan, queda el de la app, que es lo que alguien vio.
     Decision de Diego, 23/9/2026."""
     # SI EL MATCH VINO POR UN ALIAS, EL NOMBRE NO SE TOCA (23/9/2026)
     #
     # Un alias existe porque alguien -o el propio sistema al contestar una
     # dudosa- ya dijo "esta ficha tambien se llama asi". Eso no lo convierte en
-    # el nombre bueno: el sheet escribe "Persona AJ" y la ficha se
-    # llama "Persona AK". Al resolver esa dudosa, la regla vieja renombro la
+    # el nombre bueno: el sheet escribe "Persona AI" y la ficha se
+    # llama "Persona AJ". Al resolver esa dudosa, la regla vieja renombro la
     # ficha con el error de tipeo del sheet.
     #
     # Asi que por alias se completa (house, camada, sede) pero no se renombra.
@@ -584,6 +590,225 @@ def no_egresados_aplicar(cli, h, res, por_clave, extra):
     return dudosas
 
 
+# ---------------------------------------------------------- staff con camada
+
+# Quien deja en padron_cambios lo que este script saca. corregidas() no lo
+# cuenta como corregido a mano: si no, la persona que vuelve a la hoja no
+# recuperaria la camada.
+QUIEN = "padron_unico.py"
+
+
+def total_archive(cli):
+    """Total Archive (la lista Exalumnos del panel de Fuentes), que vale como
+    padron por debajo de las hojas (Diego, 13/11/2026).
+
+    Devuelve (camada por nombre pegado, nombres pegados que la hoja trae con
+    dos camadas). interpretar() descarta esos ultimos, y no estar en la hoja
+    no es lo mismo que estar dos veces: se listan aparte.
+    Si no se puede leer devuelve (None, None) y el que llama no toca nada."""
+    import re
+    try:
+        from alumni_camadas import HOJA as HOJA_TA, interpretar
+        from listas import Listas
+        L = Listas(cli)
+        ex = L.de_tipo("exalumnos")
+        if not ex:
+            print("   (no hay lista de exalumnos con link en Fuentes: Total Archive no se lee)")
+            return None, None
+        filas = L.filas(ex[0], HOJA_TA)
+    except Exception as e:   # una hoja que no se lee no tira la vuelta
+        print("   (Total Archive no se pudo leer: %s)" % str(e)[:160])
+        return None, None
+    reg, _ = interpretar(filas)
+    camadas = defaultdict(set)
+    for f in filas[1:]:
+        f = list(f) + [None] * 4
+        m = re.search(r"(19\d\d|20\d\d)", str(f[2] or ""))
+        if f[0] and f[1] and m:
+            camadas[pegado("%s %s" % (f[1], f[0]))].add(int(m.group(1)))
+    dobles = {k for k, v in camadas.items() if len(v) > 1}
+    # (camada, apellido): la clave de interpretar() es "nombre apellido", asi
+    # que la ultima palabra es la del apellido
+    return {k.replace(" ", ""): (v[0], k.split()[-1]) for k, v in reg.items()}, dobles
+
+
+def staff_camadas(gente_db, hoja_alumni, ta, ta_dobles, corr):
+    """La camada de una ficha de staff la dan las hojas (3/12/2026).
+
+    POR QUE. people.cohort de un staff lo pone en la camada
+    (camada_personas: cohort = la camada y kind <> noise). Eso esta bien para
+    el exalumno que hoy trabaja en el colegio y mal en los demas: 30 fichas de
+    staff tenian camada, y de donde salio no siempre era una hoja. Una era una
+    camada vieja de la hoja Alumni, de una fila que el equipo ya saco (la
+    persona no era exalumna). Otra la tenia porque se le puso como alias el
+    nombre de una alumna de esa camada, que tiene su propia ficha. Ademas la
+    camada no es un adorno para el reconocimiento: faces_eventos.py no le
+    propone a un staff con camada ninguna foto de ese año o anterior, asi que
+    una camada equivocada lo saca de todas sus fotos viejas.
+
+    LA REGLA. Se miran Alumni y Total Archive, por el nombre o un alias de la
+    ficha, sin espacios (el apostrofo esta escrito de dos maneras):
+
+      queda     una fila con esa camada y ese nombre, que no es el nombre
+                propio de otra ficha.
+      sale      la fila con esa camada es el nombre propio de OTRA ficha (la
+                camada es de esa: la persona, si es la misma, sigue en la
+                camada por esa ficha), o no hay ninguna fila con ese apellido
+                y esa camada.
+      dudosa    no hay fila exacta pero si una con el mismo apellido y la
+                misma camada (un apodo, un nombre recortado: "es la misma" es
+                una decision), o la hoja dice otra camada, o Total Archive
+                trae ese nombre con dos camadas. No se toca y se lista.
+      a mano    alguien la corrigio en la app (padron_cambios, campo camada):
+                no se toca nunca.
+
+    Al salir la camada sale tambien la house: el staff no tiene house, solo
+    el exalumno (Diego, 29/9/2026).
+    """
+    ani = {}
+    # (apellido, camada) -> filas: la ultima palabra del nombre de cada fila
+    por_apellido = defaultdict(list)
+    for s in hoja_alumni.values():
+        k = pegado(s["nombre"])
+        ani[k] = s.get("camada")
+        if s.get("camada"):
+            por_apellido[((clave(s["nombre"]).split() or [""])[-1], s["camada"])].append(("Alumni", k))
+    for k, (c, ape) in ta.items():
+        por_apellido[(ape, c)].append(("Total Archive", k))
+    ta = {k: c for k, (c, _) in ta.items()}
+    duenos = defaultdict(list)
+    for p in gente_db.values():
+        duenos[pegado(p.get("display_name"))].append(p)
+
+    res = {"queda": [], "sale": [], "dudosa": [], "a_mano": []}
+    for p in sorted(gente_db.values(), key=lambda x: x["id"]):
+        if p.get("kind") != "staff" or not p.get("cohort"):
+            continue
+        cam = int(p["cohort"])
+        if (p["id"], "camada") in corr:
+            res["a_mano"].append((p, "corregida en la app"))
+            continue
+        ks = [pegado(p.get("display_name"))] + [pegado(a) for a in (p.get("aliases") or []) if a]
+        propias, ajenas, otra_camada = [], [], []
+        for k in [k for k in ks if k]:
+            otros = [o for o in duenos.get(k, []) if o["id"] != p["id"]]
+            for fuente, c in (("Alumni", ani.get(k)), ("Total Archive", ta.get(k))):
+                if c is None:
+                    continue
+                if c != cam:
+                    otra_camada.append("%s dice %s" % (fuente, c))
+                elif otros:
+                    ajenas.append((fuente, otros))
+                else:
+                    propias.append(fuente)
+        if propias:
+            res["queda"].append((p, "+".join(sorted(set(propias)))))
+            continue
+        if ajenas:
+            fuente, otros = ajenas[0]
+            res["sale"].append((p, "la fila de %s es de la ficha %s" % (
+                fuente, ", ".join(str(o["id"]) for o in otros))))
+            continue
+        if otra_camada:
+            res["dudosa"].append((p, "; ".join(sorted(set(otra_camada)))))
+            continue
+        if any(k in ta_dobles for k in ks):
+            res["dudosa"].append((p, "Total Archive trae el nombre con dos camadas"))
+            continue
+        ape = (clave(p.get("display_name")).split() or [""])[-1]
+        parecidas = por_apellido.get((ape, cam), [])
+        if parecidas:
+            fichas = sorted({o["id"] for _, k in parecidas for o in duenos.get(k, [])
+                             if o["id"] != p["id"]})
+            res["dudosa"].append((p, "mismo apellido y camada en %s%s" % (
+                "+".join(sorted({f for f, _ in parecidas})),
+                (" (ficha %s)" % ", ".join(map(str, fichas))) if fichas else " (sin ficha)")))
+            continue
+        res["sale"].append((p, "ni Alumni ni Total Archive la tienen"))
+    return res
+
+
+def alias_cruzados(gente_db):
+    """Fichas con un alias que es el nombre propio de OTRA ficha viva.
+
+    Un alias dice "esta ficha tambien se llama asi". Si ese nombre es el de
+    otra ficha, toda lectura por nombre ve dos candidatas y no elige: la fila
+    de la hoja no completa a ninguna de las dos (ni sede, ni house, ni el
+    Status de staff), y los cruces exactos por alias (Total Archive) le dan a
+    una los datos de la otra. Se listan; sacar el alias es una decision sobre
+    si son la misma persona."""
+    duenos = defaultdict(list)
+    for p in gente_db.values():
+        duenos[pegado(p.get("display_name"))].append(p["id"])
+    out = []
+    for p in sorted(gente_db.values(), key=lambda x: x["id"]):
+        for a in (p.get("aliases") or []):
+            otros = [i for i in duenos.get(pegado(a), []) if i != p["id"]]
+            if a and otros:
+                out.append((p["id"], otros))
+    print("\n== Alias que son el nombre de otra ficha: %d" % len(out))
+    for pid, otros in out:
+        print("      ficha %s tiene de alias el nombre de la ficha %s"
+              % (pid, ", ".join(map(str, otros))))
+    return out
+
+
+def staff_camadas_informe(res):
+    """En GitHub el log es publico: ids, no nombres."""
+    pub = en_actions()
+
+    def f(p):
+        return ("ficha %s" % p["id"]) if pub else "%s (ficha %s)" % (p["display_name"], p["id"])
+
+    total = sum(len(v) for v in res.values())
+    print("\n== Staff con camada: %d fichas" % total)
+    print("   respaldadas por una hoja (quedan):    %d" % len(res["queda"]))
+    print("   sin respaldo (se les saca la camada): %d" % len(res["sale"]))
+    print("   dudosas (no se tocan):                %d" % len(res["dudosa"]))
+    print("   corregidas en la app (no se tocan):   %d" % len(res["a_mano"]))
+    for clase in ("sale", "dudosa", "a_mano"):
+        for p, motivo in res[clase]:
+            print("      %-6s %s  camada %s%s  %s" % (
+                clase, f(p), p.get("cohort"),
+                ("  house %s" % p["house"]) if p.get("house") and not pub else "", motivo))
+
+
+def staff_camadas_aplicar(cli, res, corr):
+    """Saca camada y house a las fichas de "sale", con rastro en padron_cambios
+    (de ahi padron_sheet.py lo lleva a Correcciones).
+
+    El filtro lleva la camada que se leyo: si alguien la cambio entre la
+    lectura y la escritura, no se pisa, y sin escritura no hay rastro. Una
+    ficha que falla no frena las demas, pero se cuenta y se dice."""
+    n = err = 0
+    for p, motivo in res["sale"]:
+        campos = {"cohort": None}
+        if p.get("house") and (p["id"], "house") not in corr:
+            campos["house"] = None
+        try:
+            cli.update("people", campos, id="eq.%d" % p["id"], cohort="eq.%d" % int(p["cohort"]))
+            ahora = cli.select("people", select="cohort,house", id="eq.%d" % p["id"])
+            if not ahora or ahora[0].get("cohort") is not None:
+                print("      ficha %s: la camada cambio entre la lectura y la escritura; "
+                      "no se toco" % p["id"])
+                continue
+            filas = [{"person_id": p["id"], "campo": "camada", "antes": str(p["cohort"]),
+                      "despues": None, "quien": QUIEN}]
+            if "house" in campos:
+                filas.append({"person_id": p["id"], "campo": "house", "antes": p["house"],
+                              "despues": None, "quien": QUIEN})
+            for fila in filas:
+                cli.upsert("padron_cambios", [fila])
+            n += 1
+        except Exception as e:
+            err += 1
+            print("      ficha %s: error al escribir (%s)" % (p["id"], str(e)[:120]))
+    print("   escrito: camada sacada a %d fichas de staff%s"
+          % (n, ("; %d con error" % err) if err else ""))
+    if err:
+        raise RuntimeError("staff con camada: %d fichas no se pudieron escribir" % err)
+
+
 # ---------------------------------------------------------------- comparar
 
 def padron(cli, extra=()):
@@ -615,8 +840,13 @@ def padron(cli, extra=()):
 def corregidas(cli):
     """(person_id, campo) -> el valor que alguien dejo a mano en la app."""
     out = {}
-    for c in cli.select("padron_cambios", select="person_id,campo,despues,creado_at",
+    for c in cli.select("padron_cambios", select="person_id,campo,despues,quien,creado_at",
                         order="creado_at"):
+        # lo que dejo este mismo script (una camada sin respaldo que saco) es
+        # rastro, no una correccion a mano: si contara, la persona que vuelve
+        # a la hoja no recuperaria la camada
+        if c.get("quien") == QUIEN:
+            continue
         out[(int(c["person_id"]), c["campo"])] = c.get("despues")
     return out
 
@@ -625,7 +855,7 @@ def parecidas(altas, por_clave):
     """De las altas, cuales se parecen a alguien que ya esta.
 
     Es la pregunta que decide si el sheet se puede aplicar: "Agustina Cabllero"
-    y "Persona AL" no son gente nueva, son Caballero y Canelotto mal
+    y "Persona AK" no son gente nueva, son Caballero y Canelotto mal
     tipeados. Darlos de alta seria crear el duplicado que acabamos de sacar.
 
     Se compara solo contra los que comparten alguna palabra -si no, son 1.600
@@ -653,11 +883,11 @@ def parecidas(altas, por_clave):
             r = difflib.SequenceMatcher(None, k, k2).ratio()
             # UNO CONTENIDO EN EL OTRO (23/9/2026)
             #
-            # difflib mira las letras, asi que "Persona AM Echegaray Santomil"
-            # y "Persona AN" dan 0,68 y pasaban como gente nueva: el
+            # difflib mira las letras, asi que "Persona AL Echegaray Santomil"
+            # y "Persona AM" dan 0,68 y pasaban como gente nueva: el
             # sheet trae el nombre legal completo y la app el corto. Entraron
             # 140 duplicados asi antes de que esto estuviera. Dos palabras de
-            # minimo para que "Persona Z" no se coma a cualquier Juan.
+            # minimo para que "Persona Y" no se coma a cualquier Juan.
             pal2 = set(k2.split())
             if len(pal) >= 2 and len(pal2) >= 2 and (pal <= pal2 or pal2 <= pal):
                 r = max(r, 0.9)
@@ -672,7 +902,7 @@ def por_un_alias(nombre, por_alias):
     """La ficha cuyo ALIAS es casi este nombre.
 
     POR QUE (23/9/2026). Diego corrigio su nombre en el sheet -"Diego Alejadro
-    Medina" -> "Persona AO"- y la lectura siguiente no lo reconocio:
+    Medina" -> "Persona AN"- y la lectura siguiente no lo reconocio:
     el alias guardaba la version con el error, asi que el nombre corregido
     parecia una persona nueva y volvia a la cola de dudosas. Preguntar dos veces
     lo mismo, y encima por una correccion, es al reves de lo que tiene que
@@ -976,6 +1206,26 @@ def main():
                 cli.update("people", faltan, id="eq.%d" % p["id"],
                            **{c: "is.null" for c in faltan})
 
+    # Staff con camada: al final, porque necesita Alumni y Total Archive
+    # enteras. Si alguna de las dos no se pudo leer o vino vacia no se saca
+    # nada: sin la hoja, todos parecerian sin respaldo.
+    falla_staff = None
+    if quiere in ("", "alumni", "staff"):
+        alias_cruzados(gente_db)
+        hoja_ani = hoja_alumni if hoja_alumni is not None else alumni(h)
+        ta, ta_dobles = total_archive(cli)
+        if not hoja_ani or not ta:
+            print("\n== Staff con camada: no se mira (Alumni %s, Total Archive %s)"
+                  % (len(hoja_ani or {}), "sin leer" if ta is None else len(ta)))
+        else:
+            res_st = staff_camadas(gente_db, hoja_ani, ta, ta_dobles, corr)
+            staff_camadas_informe(res_st)
+            if a.aplicar and not a.solo_completar:
+                try:
+                    staff_camadas_aplicar(cli, res_st, corr)
+                except RuntimeError as e:
+                    falla_staff = e
+
     if not a.aplicar:
         print("\nEnsayo: no se escribio nada. Agregar --aplicar.")
         return
@@ -986,6 +1236,9 @@ def main():
     with open(ruta, "w", encoding="utf-8") as fh:
         fh.write("\n".join(dudosas) + "\n")
     print("\nListo. Las %d dudosas quedaron en %s" % (len(dudosas), ruta))
+    if falla_staff:
+        # el resto de la vuelta ya escribio; el paso igual sale con error
+        sys.exit(str(falla_staff))
 
 
 if __name__ == "__main__":

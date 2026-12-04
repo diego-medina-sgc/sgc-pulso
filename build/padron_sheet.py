@@ -22,7 +22,7 @@ queda a la vista para arreglar la fuente de verdad.
 
 El nombre va entero, como quedo en la app, y no partido en Forename/Surname:
 partirlo es adivinar donde termina el nombre y empieza el apellido, que es
-justo el error que trajo "Persona AG".
+justo el error que trajo "Persona AF".
 
 NO EGRESADOS (3/12/2026)
 
@@ -259,7 +259,7 @@ def partir_nombre(display, apellido):
 
     Si la ficha guarda el apellido y el nombre termina con el, se parte ahi.
     Si no, el nombre va entero en Nombre y Apellido queda como esta guardado
-    (o vacio): partirlo a ojo es el error de "Persona AG"."""
+    (o vacio): partirlo a ojo es el error de "Persona AF"."""
     display = (display or "").strip()
     ape = (apellido or "").strip()
     if ape and display.lower().endswith(" " + ape.lower()):

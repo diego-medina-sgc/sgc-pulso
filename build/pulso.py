@@ -239,7 +239,7 @@ PASOS = [
     paso("padronunico",    ["padron_unico.py", "--aplicar"],
          ["drive:1wlAT6t-0f7m7ZvxbC4k_zT4etCH_Pl8HRYIU-_U7hDU"],
          quieto=False, cada_h=1),
-    # El nombre escrito en el archivo del carnet ("Persona AP 1.jpg") identifica
+    # El nombre escrito en el archivo del carnet ("Persona AO 1.jpg") identifica
     # a la persona sin que nadie lo corra a mano: cuando se renombra un archivo
     # en Drive o entra alguien nuevo al padron, la firma cambia y corre en la
     # misma vuelta (20/10/2026: un carnet renombrado el 19/10 seguia sin dueno

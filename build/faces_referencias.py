@@ -300,9 +300,10 @@ def catalogo(cli):
     pp = cli.select("photo_people",
                     select="photo_id,person_id,source,"
                            "photos(folder_id,source,url_host,url_core,external_realm)")
-    fol = cli.select("folders", select="id,year,campus")
+    fol = cli.select("folders", select="id,year,campus,is_mugshot")
     anio = {f["id"]: f.get("year") for f in fol}
     campus = {f["id"]: f.get("campus") for f in fol}
+    carnet = {f["id"] for f in fol if f.get("is_mugshot")}
 
     # Zenfolio tambien: sus huellas salen del cache de faces_huellas.py, y si
     # falta alguna se baja con zenfolio.py. Quedaba afuera de aca desde antes
@@ -325,8 +326,12 @@ def catalogo(cli):
         if ph.get("source") not in ("drive", "zenfolio"):
             continue
         fid = ph.get("folder_id")
+        # _una: el nombre sale del archivo y la carpeta no es de carnets
+        # (faces.archivo_pide_una_cara): solo vale con una cara en la foto
         todo.append((r["photo_id"], r["person_id"], anio.get(fid), campus.get(fid),
-                     dict(ph, _fuente=r.get("source"))))
+                     dict(ph, _fuente=r.get("source"),
+                          _una=faces.archivo_pide_una_cara(r.get("source"),
+                                                           fid in carnet))))
 
     # La marca de agua de Zenfolio cae encima de la cara y la arruina como
     # referencia. Medido sobre los 622 retratos que estan en las dos fuentes,
@@ -380,6 +385,35 @@ def de_caras_todas(ruta, pend, cajas):
         f = quiero[k]
         out[(f[0], int(f[1]))] = (V[fila[i]], int(f[1]), f[2], f[3])
     return out
+
+
+def caras_por_foto(fotos, todas=TODAS):
+    """{foto: caras} contadas como faces.Caras.detectar sobre la miniatura de
+    1600 (piso faces.LADO_MIN), con lo que ya midio el detector: _caras_todas
+    (>= LADO_EVENTOS) mas _caras_chicas con lado >= LADO_MIN. Sin bajar nada.
+    Una foto que el detector nunca miro no esta en el resultado.
+    np.load una vez por archivo."""
+    fotos = set(fotos)
+    if not fotos:
+        return {}
+    n, vistas = {}, set()
+    if os.path.exists(todas):
+        with np.load(todas, allow_pickle=True) as z:
+            F = z["photo_ids"].astype(str)
+        for f in F[np.isin(F, list(fotos))]:
+            n[f] = n.get(f, 0) + 1
+            vistas.add(f)
+    ruta = faces.npz(faces.CACHE_CHICAS)
+    if os.path.exists(ruta):
+        with np.load(ruta, allow_pickle=True) as z:
+            F = z["photo_ids"].astype(str)
+            L = z["lados"].astype(np.float32)
+        m = np.isin(F, list(fotos))
+        for f, lado in zip(F[m], L[m]):
+            vistas.add(f)
+            if lado >= faces.LADO_MIN:
+                n[f] = n.get(f, 0) + 1
+    return {f: n.get(f, 0) for f in vistas}
 
 
 def coherentes(nuevas, ya, por_foto):
@@ -489,7 +523,7 @@ def main():
     # Se vio la noche del 11/9/2026: caras_mal_archivadas.py saco 481 caras
     # ajenas de photo_people a las 18:58 y las referencias las seguian teniendo
     # a las 21:30. Rehacer el archivo tampoco las habria sacado, porque salian
-    # de aca y no de la base. Persona V tenia 226 caras de referencia
+    # de aca y no de la base. Una ficha tenia 226 caras de referencia
     # contra 135 identificaciones vivas: la diferencia era pura acumulacion.
     #
     # Ahora sobrevive solo lo que sigue confirmado HOY, y con la misma persona:
@@ -500,6 +534,24 @@ def main():
     ya = {k: v for k, v in ya.items() if k in vigentes}
     if antes != len(ya):
         print("Podadas: %d caras que ya no estan confirmadas" % (antes - len(ya)))
+
+    # EL NOMBRE DEL ARCHIVO FUERA DE LOS CARNETS: UNA CARA O NADA
+    # (faces.archivo_pide_una_cara, 3/12/2026). Lo nuevo pasa por cara_de sin
+    # recuadro, que ya exige una sola cara. Lo que ya estaba archivado pudo
+    # entrar por el recuadro de una foto con varias: se cuenta con lo que el
+    # detector ya midio (caras_por_foto) y, si la foto no tiene exactamente
+    # una, se saca y no se vuelve a intentar. Una foto que el detector no
+    # miro queda como estaba.
+    una = {(f[0], int(f[1])) for f in filas if f[4].get("_una")}
+    no_una = set()
+    if una:
+        cuenta = caras_por_foto({k[0] for k in una}, todas)
+        no_una = {k for k in una if k[0] in cuenta and cuenta[k[0]] != 1}
+        antes = len(ya)
+        ya = {k: v for k, v in ya.items() if k not in no_una}
+        print("Nombre del archivo fuera de carnets: %d parejas; %d en fotos sin "
+              "exactamente una cara, no son referencia (%d estaban archivadas)"
+              % (len(una), len(no_una), antes - len(ya)))
 
     cajas = cajas_guardadas(cli)
     print("Recuadros guardados: %d" % len(cajas))
@@ -521,7 +573,8 @@ def main():
         ya = {k: v for k, v in ya.items() if k not in cajas}
         print("A rehacer por venir de una foto de evento: %d" % (antes - len(ya)))
 
-    pend = [f for f in filas if (f[0], int(f[1])) not in ya]
+    pend = [f for f in filas if (f[0], int(f[1])) not in ya
+            and (f[0], int(f[1])) not in no_una]
     # Cuantas personas de referencia tiene cada foto: con mas de una, la cara
     # mas grande no es de nadie en particular (cara_de, varias=True).
     por_foto = {}
@@ -548,6 +601,9 @@ def main():
             # chica en la miniatura de 1600 no quiere decir nada para ellas
             if f[4].get("_fuente") == FUENTE_EPIGRAFE:
                 return False
+            # el nombre del archivo fuera de carnets no usa el recuadro
+            if f[4].get("_una"):
+                return False
             cj = cajas.get((f[0], int(f[1])))
             return cj is not None and (f[0], round(cj[0], 4), round(cj[1], 4)) in chicas
         antes = len(pend)
@@ -559,7 +615,9 @@ def main():
 
     # Las que tienen recuadro, primero de _caras_todas: misma miniatura, mismo
     # detector, mismo recuadro. No se baja nada (ver el docstring).
-    nuevas = de_caras_todas(todas, pend, cajas)
+    # Las del nombre del archivo fuera de carnets no: ahi el recuadro lo puso
+    # la maquina (faces.archivo_pide_una_cara) y van por cara_de sin recuadro.
+    nuevas = de_caras_todas(todas, [f for f in pend if not f[4].get("_una")], cajas)
     if nuevas:
         pend = [f for f in pend if (f[0], int(f[1])) not in nuevas]
         print("Desde _caras_todas (sin bajar nada): %d; quedan para bajar: %d"
@@ -634,7 +692,10 @@ def main():
 
     def procesar(fila):
         pid, persona, anio, camp, meta = fila
-        caja = cajas.get((pid, int(persona)))
+        # el nombre del archivo fuera de carnets: sin recuadro y sin el cache
+        # de retratos (la cara mas grande): cara_de exige una sola cara
+        una = bool(meta.get("_una"))
+        caja = None if una else cajas.get((pid, int(persona)))
         varias = len(por_foto.get(pid, ())) > 1
         # El cache de retratos guarda la cara mas grande de cada foto, que es
         # la buena en una ficha y cualquiera en un acto. Si hay recuadro, esta
@@ -645,7 +706,7 @@ def main():
             with lock:
                 hecho["varias_sin_caja"] += 1
             return None
-        if caja is None:
+        if caja is None and not una:
             v = cache.get(pid)
             if v is not None:
                 with lock:

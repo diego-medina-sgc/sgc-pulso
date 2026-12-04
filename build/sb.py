@@ -112,6 +112,9 @@ CLAVES = {
     # los .txt con epigrafes que John deja en las carpetas (26/10/2026)
     "carpeta_notas":         ("id",),
     "corridas":              ("id",),
+    # las dudas que contesta una persona en Estado del sistema (3/12/2026,
+    # sql/decisiones.sql): retratos_nombres.py lee las de su rol
+    "decisiones":            ("id",),
     # fotos_duplicadas.py elige la copia que tiene caras (23/10/2026)
     "caras_mapa":            ("photo_id",),
     "enrollments":           ("id",),

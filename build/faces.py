@@ -175,6 +175,36 @@ FUENTES_HUMANAS = ("game", "manual", "grupo")
 FUENTES_CARNET = ("filename", "mugshot_filename", "epigrafe_cara")
 
 
+# EL NOMBRE DEL ARCHIVO FUERA DE LOS CARNETS PIDE UNA SOLA CARA (3/12/2026)
+#
+# Desde el 3/12 el nombre que el equipo escribe en el archivo identifica a la
+# persona en cualquier carpeta (retratos_nombres.py), no solo en las de
+# carnets. En un carnet hay una cara y es la de la persona. Fuera de los
+# carnets el archivo dice QUIEN esta en la foto, no CUAL de las caras es: en la
+# entrega de un premio la cara mas grande puede ser la del docente, y una
+# referencia equivocada se multiplica (regla 10).
+#
+# La regla es la de drive_por_nombre.py: la miniatura de 1600, el detector de
+# la casa (Caras.detectar, piso LADO_MIN) y exactamente una cara. Con dos o mas
+# no es referencia, aunque haya un recuadro guardado: ese recuadro lo puso la
+# maquina, nadie miro cual era. Con cero, tampoco (no hay cara).
+#
+# Medido el 3/12/2026 con build/_medir_filename_una_cara.py, misma cuenta que
+# drive_por_nombre.py:
+#   ya en la base (1.599 parejas fuera de carnets): 1 cara 1.598, 2+ 1
+#   tanda nueva de retratos_nombres (386): 1 cara 358, 2+ 9, 0 caras 19
+# De las 9 con varias, 5 tenian un recuadro de la maquina (origen eventos)
+# para esa persona: con la regla vieja ese recuadro las hacia referencia.
+FUENTES_ARCHIVO = ("filename", "mugshot_filename")
+
+
+def archivo_pide_una_cara(fuente, carnet):
+    """True si esta pareja solo es referencia con UNA cara en la foto: el
+    nombre sale del archivo (FUENTES_ARCHIVO) y la carpeta no es de carnets
+    (folders.is_mugshot). Dentro de los carnets, igual que siempre."""
+    return (fuente or "") in FUENTES_ARCHIVO and not carnet
+
+
 # UNA CARA EN DISPUTA NO ES REFERENCIA (15/10/2026)
 #
 # caras_disputadas guarda las parejas (foto, persona) donde una respuesta humana
